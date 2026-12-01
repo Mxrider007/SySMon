@@ -1,0 +1,172 @@
+# Pushing a tag vX.Y.Z (X.Y.Z = versionName) first runs CI (ci.yml) on the
+# tagged commit, then builds the free edition signed with the upload key,
+# verifies it, and creates a DRAFT GitHub release with the APK attached.
+# Nothing is public until you edit the draft and publish it.
+# The R8 mapping file (needed to decode crash stack traces) is uploaded as a
+# workflow artifact, which expires after 90 days: download it and keep it.
+#
+# Running the workflow by hand (Actions > Release > Run workflow) is a dry run
+# on main (or a v* tag; the release environment admits only those): it builds
+# and verifies but never creates a release. Without the signing secrets, a dry
+# run builds unsigned.
+#
+# Signing secrets, in the "release" environment (see README, "Releases"):
+#   SYSMON_KEYSTORE_BASE64    the keystore file, base64-encoded
+#   SYSMON_KEYSTORE_PASSWORD, SYSMON_KEY_ALIAS, SYSMON_KEY_PASSWORD
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The full CI (both editions, translations, lint) on exactly this commit,
+  # so a tag pushed without a CI run can't produce a signed release.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build, verify and draft the release
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write # gh release create
+    env:
+      # SHA-256 of the certificate every SysMon release is signed with (the
+      # upload key). A build signed with any other key fails here instead of
+      # producing an APK that cannot update existing installs.
+      EXPECTED_CERT_SHA256: c7cc13c02a6df5455e3bf0f9ddb7a1be386662dccdd4b06da620aa8e30669f14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the version check compares with the previous release tag
+
+      # gradle-wrapper.jar runs with the signing secrets in reach: check it
+      # against Gradle's published checksums first. (The distribution it
+      # downloads is pinned by distributionSha256Sum in the wrapper properties.)
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      # No Gradle cache here: release builds start from a clean slate.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Check the version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(python3 tools/check_version.py --print)"
+          if [ "$EVENT" = push ]; then
+            previous="$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)"
+            if [ -n "$previous" ]; then
+              python3 tools/check_version.py --tag "$TAG" --previous-ref "$previous"
+            else
+              python3 tools/check_version.py --tag "$TAG"
+            fi
+          else
+            python3 tools/check_version.py
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Look for the signing secrets
+        id: signing
+        env:
+          EVENT: ${{ github.event_name }}
+          HAVE_SECRETS: >-
+            ${{ secrets.SYSMON_KEYSTORE_BASE64 != '' && secrets.SYSMON_KEYSTORE_PASSWORD != ''
+            && secrets.SYSMON_KEY_ALIAS != '' && secrets.SYSMON_KEY_PASSWORD != '' }}
+        run: |
+          if [ "$HAVE_SECRETS" = true ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            echo "::warning::The signing secrets are not set, so this dry run builds unsigned. See README, Releases."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::The signing secrets are missing from the release environment. See README, Releases."
+            exit 1
+          fi
+
+      - name: Build the free edition
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          KEYSTORE_BASE64: ${{ secrets.SYSMON_KEYSTORE_BASE64 }}
+          SYSMON_KEYSTORE_PASSWORD: ${{ secrets.SYSMON_KEYSTORE_PASSWORD }}
+          SYSMON_KEY_ALIAS: ${{ secrets.SYSMON_KEY_ALIAS }}
+          SYSMON_KEY_PASSWORD: ${{ secrets.SYSMON_KEY_PASSWORD }}
+        run: |
+          if [ "$SIGNED" = true ]; then
+            umask 077
+            export SYSMON_KEYSTORE_FILE="$RUNNER_TEMP/upload.jks"
+            trap 'rm -f "$SYSMON_KEYSTORE_FILE"' EXIT
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$SYSMON_KEYSTORE_FILE"
+            ./gradlew --no-daemon --stacktrace :app:assembleFreeRelease
+          else
+            ./gradlew --no-daemon --stacktrace :app:assembleFreeRelease -Psysmon.allowUnsignedRelease=true
+          fi
+
+      - name: Verify the APK
+        id: apk
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          cert=()
+          if [ "$SIGNED" = true ]; then cert=(--cert-sha256 "$EXPECTED_CERT_SHA256"); fi
+          apks=(app/build/outputs/apk/free/release/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error::Expected one release APK, found: ${apks[*]}"
+            exit 1
+          fi
+          python3 tools/check_apk.py "${apks[0]}" --package com.mxrider.sysmon \
+            --version-name "$VERSION" --release "${cert[@]}" --github-output
+          mkdir -p dist
+          cp "${apks[0]}" "dist/SysMon-$VERSION.apk"
+
+      - name: Keep the R8 mapping file (90 days)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sysmon-${{ steps.version.outputs.version }}-mapping
+          path: app/build/outputs/mapping/freeRelease/mapping.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Create the draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SIZE: ${{ steps.apk.outputs.size_mb }}
+          MIN_ANDROID: ${{ steps.apk.outputs.min_android }}
+          APK_SHA256: ${{ steps.apk.outputs.sha256 }}
+        run: |
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            printf '<!-- Draft created by the Release workflow from %s. Add the notes for this version, then publish. -->\n\n' "$TAG"
+            printf '## Download\n\n'
+            printf '**`SysMon-%s.apk`** below (%s). Requires Android %s or newer.\n\n' "$VERSION" "$SIZE" "$MIN_ANDROID"
+            printf 'Open the file on your phone and, when Android asks, allow your browser or file manager to install apps. Google Play Protect may offer to scan it first; that is normal for apps from outside Google Play.\n\n'
+            printf 'To verify the download (optional):\n\n'
+            printf -- '- SHA-256 of the APK: `%s`\n' "$APK_SHA256"
+            printf -- '- Signing certificate SHA-256: `%s`\n\n' "$EXPECTED_CERT_SHA256"
+            printf '[Privacy policy](%s/blob/main/store/PRIVACY_POLICY.md) · [Report a bug](%s/issues)\n\n' "$repo_url" "$repo_url"
+            printf 'SysMon is an independent app and is not affiliated with Microsoft.\n\n'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "SysMon $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes \
+            "dist/SysMon-$VERSION.apk"
+          echo "Draft release created: $repo_url/releases (publish it from there)" >> "$GITHUB_STEP_SUMMARY"

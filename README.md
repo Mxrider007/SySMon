@@ -1,5 +1,7 @@
 # SysMon — Task Manager for Android
 
+[![CI](https://github.com/Mxrider007/SySMon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mxrider007/SySMon/actions/workflows/ci.yml)
+
 A desktop-style task manager and system monitor for Android, inspired by the Windows 11 Task Manager. Native Kotlin + Jetpack Compose, styled after the Fluent design language (Mica-style surfaces, Selawik typeface, accent-tinted live charts).
 
 **Private by design: the app requests no `INTERNET` permission.** Nothing ever leaves the device, and you can verify that yourself by inspecting the APK's permission list. No ads, no analytics, no trackers.
@@ -71,6 +73,23 @@ keyPassword=...
 ```
 
 or set the environment variables `SYSMON_KEYSTORE_FILE`, `SYSMON_KEYSTORE_PASSWORD`, `SYSMON_KEY_ALIAS` and `SYSMON_KEY_PASSWORD`. Without them, packaging a release fails with a clear error instead of producing an unsigned file by surprise; pass `-Psysmon.allowUnsignedRelease=true` if you really want an unsigned build (for example to sign it yourself afterwards).
+
+### Continuous integration
+
+Every push to `main` and every pull request runs [CI](.github/workflows/ci.yml) for both editions: the translation check, `tools/check_version.py` (the version must match in `app/build.gradle.kts` and both About strings), lint, a debug build and an unsigned release build. `tools/check_apk.py` then fails the run if an APK requests `INTERNET` or any permission missing from the allowlist in that script, if a release build is debuggable, or if native libraries aren't aligned for 16 KB memory pages. Both checkers also run locally, for example `python3 tools/check_apk.py app/build/outputs/apk/free/release/*.apk --release`. `check_apk.py` also accepts an `.aab` file.
+
+### Releases
+
+1. Bump `versionCode` and `versionName` in `app/build.gradle.kts` and `settings_about_name_version` in `app/src/main/res/values/strings_settings.xml` and `app/src/supporter/res/values/strings.xml`. Check them with the same command the Release workflow runs, for example `python3 tools/check_version.py --tag v1.0.1 --previous-ref v1.0.0`.
+2. Commit and push to `main`, then tag the commit with `v` + `versionName` and push the tag: `git tag v1.0.1 && git push origin v1.0.1`.
+3. The [Release workflow](.github/workflows/release.yml) first runs CI on the tagged commit. It then builds the free edition signed, verifies it (including the signing certificate), and creates a **draft** release with the APK attached.
+4. Download the APK from the draft and check it on a device. Also download the R8 mapping file from the workflow run: it's needed to decode crash stack traces, and the artifact expires after 90 days. Then write the notes and publish the draft.
+
+If the Release run fails, fix the problem on `main` and move the tag to the fixed commit: `git tag -f v1.0.1 && git push -f origin v1.0.1`.
+
+The Supporter edition and the AABs for Google Play are built locally from the release tag (see Building). Before uploading, run `tools/check_apk.py` on each with `--package`, `--release` and `--cert-sha256`.
+
+Signing in CI uses four secrets in a `release` environment (Settings → Environments). Create the environment before the first run and limit its deployment branches and tags to branch `main` and tags `v*`. Then add `SYSMON_KEYSTORE_BASE64` (the keystore file, base64-encoded), `SYSMON_KEYSTORE_PASSWORD`, `SYSMON_KEY_ALIAS` and `SYSMON_KEY_PASSWORD`. Running the workflow by hand on `main` (Actions → Release → Run workflow) is a dry run that never creates a release; without the secrets it builds unsigned.
 
 ## Translations
 
