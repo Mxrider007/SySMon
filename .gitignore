@@ -19,3 +19,6 @@ store/videos/
 
 # Local-only notes and signing material that must never be committed.
 /private/
+
+# Python bytecode from running the tools/ scripts.
+__pycache__/
